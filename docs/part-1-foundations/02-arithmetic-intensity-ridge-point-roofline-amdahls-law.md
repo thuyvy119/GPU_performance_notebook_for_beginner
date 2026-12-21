@@ -229,3 +229,120 @@ Using the table in 2.3: vector add (0.083) is far below a ridge point of 100, an
 
 **The ridge point changes.** A faster math path (such as tensor cores) raises the compute peak and therefore the ridge point: the GPU now needs *more* work per byte to stay busy, and more operations become memory-limited. In general, GPU math speed has grown faster than memory bandwidth over the years, so ridge points have tended to rise.
 
+## 2.6 The roofline
+
+The roofline puts the two limits together. For an operation with intensity $I$, the best speed it can reach is:
+
+$$
+\text{attainable FLOP/s} = \min\Big(\text{peak compute},\ I \times \text{peak bandwidth}\Big)
+$$
+
+This is just "whichever limit it hits first":
+- The **slanted part** ($I \times \text{bandwidth}$): the speed is limited by how fast bytes arrive. More intensity means more math per byte, so you go faster.
+- The **flat part** (peak compute): you have more than enough data, and the math units are the limit.
+
+Draw this with intensity on the $x$ axis and speed on the $y$ axis (both log scales), and it looks like a roof. That is where the name comes from.
+
+![Roofline for an illustrative GPU with 200 TFLOP/s and 2 TB/s](images/roofline-illustrative.png)
+
+*Open circles mark each operation's **limit** (the highest point the roofline allows for its intensity). They are not measurements. The green cross is an example of a measured kernel sitting below its limit.*
+
+### The same idea in time
+
+You can also ask for the shortest possible time. An operation needs at least enough time to do all its math, and at least enough time to move all its bytes, so:
+
+$$
+\text{time} \ \ge\ \max\left(\frac{F}{\text{peak compute}},\ \frac{B_{\min}}{\text{peak bandwidth}}\right)
+$$
+
+Whichever of the two is bigger tells you what is limiting.
+
+### Worked examples (illustrative GPU)
+
+**Vector add, $N = 25$ million FP32 elements** (so $B_{\min} = 3 \times 25 \times 10^6 \times 4 = 300$ MB, using the formula from 2.3):
+
+- Math time: $25 \times 10^6 / 200 \times 10^{12} = 0.000125$ ms
+- Memory time: $300\ \text{MB} / 2\ \text{TB/s} = 0.15$ ms
+- Memory time is far bigger, so the best possible time is about **0.15 ms**. Memory-limited.
+
+As a speed: $0.083 \times 2\ \text{TB/s} \approx 0.167$ TFLOP/s, which is only 0.08% of the 200 TFLOP/s peak. That is not a problem. For a memory-limited operation, you judge success by **bandwidth** (how close to 2 TB/s), not by FLOP/s. If a 0.2 ms run was measured, it reached $0.15 / 0.2 = 75\%$ of the best possible.
+
+**Matmul 1024³ (FP32 count, from 2.3):**
+
+- Math time: $2.15 \times 10^9 / 200 \times 10^{12} \approx 10.7\ \mu\text{s}$
+- Memory time: $12.6\ \text{MB} / 2\ \text{TB/s} \approx 6.3\ \mu\text{s}$
+- Math time is bigger, so the best possible time is about **10.7 µs**. Compute-limited, *in principle*.
+
+**Decode matmul ($M = 1$, $4096 \times 4096$, BF16, from the table in 2.3):**
+
+- Math time: $33.6 \times 10^6 / 200 \times 10^{12} \approx 0.17\ \mu\text{s}$
+- Memory time: $33.6\ \text{MB} / 2\ \text{TB/s} \approx 16.8\ \mu\text{s}$
+- The best possible time is about **16.8 µs**, set entirely by reading the weights. This is the Chapter 1 hook in action: generating a token is limited by how fast the weights can be read.
+
+**Same matmul with $M = 256$:** math time is about 42.9 µs and memory time about 18.9 µs, so it flips to compute-limited. Batching moved the operation across the ridge point.
+
+## 2.7 How to read a roofline chart
+
+To place a **measured** kernel on the chart:
+- $x$ = its arithmetic intensity (from the hand calculation).
+- $y$ = its achieved speed = $F$ ÷ measured time.
+
+Then look at where it sits relative to the roof:
+
+| What you see | What it suggests |
+| --- | --- |
+| **On or near the slanted roof** | You are close to the best possible speed for this memory-limited operation. To go faster you must move fewer bytes: fuse operations, use a smaller dtype, reuse data (Chapter 17 and later). |
+| **On or near the flat roof** | You are close to the math limit. To go faster you need a faster math path (for example tensor cores) or a better algorithm. |
+| **Far below the roof** | Something other than the two limits is slowing you down. Chapter 3 lists the usual suspects: launch overhead, too little parallelism, poor access patterns. |
+| **Above the roof** | Your estimate is wrong (for example, the data was served from cache, or you counted bytes or FLOPs incorrectly). Re-check it. |
+
+## 2.8 Why estimates do not identify the bottleneck
+
+The numbers in this chapter are **estimates built from stated assumptions**, and measurements are **derived from those estimates plus timing**. Neither directly shows *why* a kernel is slow. The roofline is an **upper bound**, a ceiling and not a prediction. Be careful of these traps:
+- **High effective bandwidth does not prove memory-bound.** If the logical bytes are served from cache, the estimate can even exceed the DRAM peak.
+- **High FLOP/s does not prove compute-bound.** Different instruction types (tensor-core versus regular units) have very different peaks.
+- **Low numbers do not identify a cause.** A kernel far below the roof may be limited by launch overhead, poor memory access patterns, low occupancy, synchronization, or something else entirely.
+- **The estimate may not describe what actually ran.** Extra temporaries, multiple kernels, or a different algorithm change the real work and traffic.
+
+And should be notice what the simple roofline does not include:
+- It **ignores the fixed cost of launching work.** A tiny kernel can sit far below the roof even though nothing is wrong. (Chapter 3.)
+- It assumes the GPU is **kept busy**, with enough independent work. (Chapters 5 and 8.)
+- It uses **logical bytes**. Real traffic can be higher.
+- The simple version uses **one** memory speed (GPU main memory). Real GPUs have caches and faster on-chip memory, and fancier "hierarchical" rooflines exist.
+- The matmul above has a best time of 10.7 µs, but a matmul that small is unlikely to get near it. Being *allowed* to reach the roof does not mean you will.
+
+The right procedure is: compare each measurement with the *relevant hardware limits* (published peaks for your exact GPU and precision), form a hypothesis, then look for **additional evidence**, such as profiler counters, to confirm or reject it. Chapter 3 will give the vocabulary for forming hypotheses, Chapter 22 (expected) and Lab provide the evidence.
+
+> Do not conclude that a kernel is memory-bound solely because its effective bandwidth is high, or compute-bound solely because its FLOP/s is high. A point near the roof does not prove what the bottleneck is, and a point far from it does not tell you why.
+
+## 2.9 See it, and play with it
+
+A static picture is only the start. These are worth ten minutes each:
+- **Interactive demo (BrrrViz):** [brrrviz.com/roofline/slow-kernels](https://brrrviz.com/roofline/slow-kernels). 
+- **Interactive simulator (IIIT Hyderabad virtual lab):** [roofline analysis experiment](https://aca-iiith.vlabs.ac.in/exp/roofline-analysis/procedure.html). Move sliders for bandwidth and compute, and click to add your own points.
+- **The scaling book, "All About Rooflines":** [jax-ml.github.io/scaling-book/roofline](https://jax-ml.github.io/scaling-book/roofline). Written for TPUs and LLMs, with clear diagrams of compute-bound versus memory-bound regions. The ideas transfer to GPUs.
+- **Nsight Compute roofline charts:** the NVIDIA profiler can draw a roofline for a real kernel. See [Accelerating HPC applications with Nsight Compute roofline analysis](https://developer.nvidia.com/blog/accelerating-hpc-applications-with-nsight-compute-roofline-analysis). We will use it in Chapter 22.
+- **NERSC roofline guide:** [docs.nersc.gov/tools/performance/roofline](https://docs.nersc.gov/tools/performance/roofline/). More detail, including hierarchical rooflines.
+
+## Summary
+
+- Arithmetic intensity is FLOPs per byte moved: calculate $F$, calculate $B_{\min}$, divide. It depends on the shape and dtype as well as the operation.
+- Vector add, ReLU, row sum, softmax, and layer norm all sit below 1 operation per byte, while a large matmul is around 171. The same matmul can have intensity around 1 when it has very few rows.
+- The ridge point is the GPU's own FLOP-per-byte ratio: peak compute divided by peak bandwidth. Below it an operation is memory-limited; above it, compute-limited.
+- The roofline says the best speed is the smaller of peak compute and intensity × bandwidth. Equivalently, the minimum time is the larger of the math time and the memory time.
+- The roofline is an upper bound. It ignores launch overhead and assumes the GPU is kept busy. Estimates and measurements generate hypotheses, not conclusions.
+- Amdahl's law: overall speedup is $1 / ((1-p) + p/s)$. The gain from improving one part is capped by how much of the time that part takes.
+- Use both: profile first, pick the biggest part, check its roofline, then estimate the overall gain.
+
+## References
+
+-  Williams, S., Waterman, A., Patterson, D. (2009). "Roofline: An Insightful Visual Performance Model for Multicore Architectures." *Communications of the ACM* 52(4), 65–76. The original roofline paper (title seen in other sources; check the DOI, doi:10.1145/1498765.1498785, before publishing).
+- NVIDIA. [*GPU Performance Background User's Guide*](https://docs.nvidia.com/deeplearning/performance/dl-performance-gpu-background/index.html). Arithmetic intensity versus the ops:byte ratio.
+- NVIDIA. [*Matrix Multiplication Background User's Guide*](https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html). Matmul shapes that are math- or memory-limited; matrix-vector products are always memory-limited.
+- Austin, J., et al. (2025). [*How to Scale Your Model*, "All About Rooflines"](https://jax-ml.github.io/scaling-book/roofline). Google DeepMind.
+- Horace He. [*Making Deep Learning Go Brrrr From First Principles*](https://horace.io/brrr_intro.html) (2022). Compute, memory bandwidth, and overhead; why compute has outpaced bandwidth.
+- NERSC. [*Roofline Performance Model*](https://docs.nersc.gov/tools/performance/roofline/).
+- NVIDIA Developer Blog. [*Accelerating HPC Applications with Nsight Compute Roofline Analysis*](https://developer.nvidia.com/blog/accelerating-hpc-applications-with-nsight-compute-roofline-analysis).
+- IIIT Hyderabad Virtual Labs. [*Roofline Performance Model Analysis*](https://aca-iiith.vlabs.ac.in/exp/roofline-analysis/procedure.html). Interactive simulator.
+- BrrrViz. [*Roofline*](https://brrrviz.com/roofline/slow-kernels). Interactive; its content loads dynamically and could not be read automatically, so check it yourself.
+- Amdahl, G. M. (1967). "Validity of the Single Processor Approach to Achieving Large Scale Computing Capabilities." *AFIPS Spring Joint Computer Conference*, 483–485. doi:10.1145/1465482.1465560.
