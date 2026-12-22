@@ -324,6 +324,85 @@ A static picture is only the start. These are worth ten minutes each:
 - **Nsight Compute roofline charts:** the NVIDIA profiler can draw a roofline for a real kernel. See [Accelerating HPC applications with Nsight Compute roofline analysis](https://developer.nvidia.com/blog/accelerating-hpc-applications-with-nsight-compute-roofline-analysis). We will use it in Chapter 22.
 - **NERSC roofline guide:** [docs.nersc.gov/tools/performance/roofline](https://docs.nersc.gov/tools/performance/roofline/). More detail, including hierarchical rooflines.
 
+## 2.10 Amdahl's law
+
+The roofline looks at one kernel. But we usually care about a whole program or a whole request. This is where Amdahl's law helps.
+
+**The idea in one sentence:** speeding up one part of a program can only help as much as the share of time that part takes.
+
+Imagine a request that takes 100 ms, and one kernel takes 30 ms of it. Even if we made that kernel *infinitely* fast, we would still have 70 ms left. The best we can do is $100 / 70 \approx 1.43\times$ faster overall.
+
+**The formula.** Let $p$ be the fraction of the original time spent in the part we improve, and $s$ be how many times faster we make that part:
+
+$$
+\text{overall speedup} = \frac{1}{(1 - p) + \dfrac{p}{s}}
+$$
+
+(Amdahl first described this for parallel processors. The same arithmetic works for speeding up any fraction of a program.)
+
+**Example 1:** a kernel is 30% of the time ($p = 0.3$) and you make it 10× faster ($s = 10$):
+
+$$
+\frac{1}{0.70 + 0.03} = 1.37\times
+$$
+
+A tenfold improvement to the kernel gives under 1.4× overall.
+
+**Example 2:** the kernel is 90% of the time and you make it 10× faster:
+
+$$
+\frac{1}{0.10 + 0.09} = 5.26\times
+$$
+
+**The ceiling.** Even with $s \to \infty$, the speedup is at most $1 / (1 - p)$:
+
+| Share of time $p$ | Best possible overall speedup |
+| --- | --- |
+| 10% | 1.11× |
+| 30% | 1.43× |
+| 50% | 2× |
+| 90% | 10× |
+| 95% | 20× |
+
+### Using the roofline and Amdahl together
+
+1. **Profile the whole program** and find which parts take the most time (this is $p$ for each part).
+2. **Pick the biggest part.**
+3. **Use the roofline** on that kernel to see how much faster it could possibly get (this bounds $s$: current time ÷ best possible time).
+4. **Plug $p$ and $s$ into Amdahl.** If the overall gain is small, look for a bigger target.
+
+**Example.** A kernel takes 20% of the program, and its roofline says it could be at most 3× faster. Best case overall: $1 / (0.80 + 0.20/3) = 1.15\times$. That is a lot of work for a 15% gain. Perhaps there is a part that takes 60% of the time to look at first.
+
+### Two cautions
+
+- Amdahl assumes the *rest* of the program stays the same and the workload size is fixed. In practice, speeding up one part can reveal a new bottleneck somewhere else.
+- It tells you the **maximum** gain, not the gain you will actually get.
+
+## Check your understanding
+
+Try to answer aloud before reading the model answer. These are also the kind of questions that come up in interviews.
+
+**1. What is arithmetic intensity, and why does it matter?**
+It is FLOPs divided by bytes moved. It tells you whether an operation asks for a lot of math per byte (it can keep the math units busy) or very little (it will wait for data). Compared with the GPU's ridge point, it gives a first guess at what limits the operation.
+
+**2. Walk me through the work, bytes, and intensity of a vector add in FP32.**
+One addition per element, so $F = N$. It reads two arrays and writes one, so $B = 3 \times 4 \times N = 12N$ bytes. Intensity is $1/12 \approx 0.083$ FLOP per byte.
+
+**3. What is the ridge point, and how do you calculate it?**
+It is peak compute divided by peak memory bandwidth, in FLOP per byte. Below it an operation is memory-limited; above it, compute-limited. It depends on the dtype, because different math paths have different peaks.
+
+**4. A kernel sits far below the roofline. What does that tell you?**
+That it is not limited only by memory bandwidth or peak compute. Something else is likely involved, such as launch overhead, too little parallelism, or poor memory access. I would check those next, with a size sweep and a profiler.
+
+**5. Your kernel reaches a high effective bandwidth. Does that prove it is memory-bound?**
+No. Effective bandwidth is computed from logical bytes, so cache hits can make it look higher than real DRAM traffic. I would compare it with the hardware peak and confirm with profiler counters.
+
+**6. Why can a matmul be memory-bound?**
+With few rows (for example one token in LLM decoding), the weight matrix has to be read in full but is used for very little math, so intensity is about 1. With many rows, the weights are reused and intensity rises.
+
+**7. A kernel takes 30% of the runtime and you make it 10× faster. What happens to the whole program?**
+$1 / (0.7 + 0.3/10) \approx 1.37\times$ faster. The most I could get from that kernel is $1/0.7 \approx 1.43\times$.
+
 ## Summary
 
 - Arithmetic intensity is FLOPs per byte moved: calculate $F$, calculate $B_{\min}$, divide. It depends on the shape and dtype as well as the operation.
