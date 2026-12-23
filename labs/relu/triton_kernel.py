@@ -1,7 +1,7 @@
 '''
 ReLU(x) = max(x, 0)  applied element-wise
 
-Similar to lab 01.vector_add, but instead of adding two vectors, we are applying the ReLU function to a single vector
+Similar to lab vector_add, but instead of adding two vectors, we are applying the ReLU function to a single vector
 x is a length-100000 float32 vector
 BLOCK_SIZE = 1024, grid = ceil(100_000 / 1024) = 98 programs, pid in [0, 97]
 pid 0..96 each handle 1024 elements, only pid 97 handles only 672 (the rest is masked).

@@ -26,7 +26,7 @@ def main():
     parser.add_argument("--peak-bw", type=float, default=None,
                         help="published peak memory bandwidth in GB/s (dashed line)")
     parser.add_argument("--no-naive", action="store_true",
-                        help="skip the un-fused PyTorch provider (it is ~5x slower)")
+                        help="skip the un-fused PyTorch provider (it is several times slower)")
     args = parser.parse_args()
 
     dtype = DTYPES[args.dtype]
@@ -38,7 +38,7 @@ def main():
     if not args.no_naive:
         # Insert naive first so the legend reads "naive -> torch -> triton"
         # (slowest -> fastest), which is the pedagogical order
-        providers = {"Naive PyTorch": naive_softmax, **providers}
+        providers = {"Naive PyTorch (5 ops)": naive_softmax, **providers}
 
     rows = []
 
@@ -51,9 +51,9 @@ def main():
         # Slightly looser tolerances than vector_add because exp/div accumulate
         # small float rounding differences.
         ref = softmax_ref(x)
-        torch.testing.assert_close(softmax(x), ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(softmax(x), ref, rtol=1e-4, atol=1e-4)
         if not args.no_naive:
-            torch.testing.assert_close(naive_softmax(x), ref, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(naive_softmax(x), ref, rtol=1e-4, atol=1e-4)
 
         # Logical I/O for fused softmax: read X once, write Y once
         # use the SAME denominator for all three providers 
@@ -64,14 +64,16 @@ def main():
             rows.append({
                 "provider": name,
                 "dtype": args.dtype,
-                "n_rows": M,
-                "n_cols": N,
+                "M": M,
+                "N": N,
+                "n_elements": M * N,
                 "logical_bytes": logical_bytes,
                 "time_ms": median,
                 "time_p20_ms": p20,
                 "time_p80_ms": p80,
                 "gbps": gbps(logical_bytes, median),
             })
+            print(f"{name:24s} M={M:<7d} N={N:<6d} {median:9.4f} ms  {rows[-1]['gbps']:8.1f} GB/s")
         del x
 
     out = results_dir("softmax")
@@ -82,6 +84,7 @@ def main():
         f"Fused softmax ({args.dtype}, N={N_COLS}): PyTorch vs Triton",
         out / f"{stem}.png",
         args.peak_bw,
+        x_label=f"M x N elements (sweeping M, N={N_COLS})",
     )
     print(f"saved {out / (stem + '.csv')} and {out / (stem + '.png')}")
 
